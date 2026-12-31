@@ -734,29 +734,27 @@ fn render_antigravity_always_on_rule(always_on_frontmatter: bool, include_allow_
     out.push_str(RULE_CONTENT_HEADING);
     out.push('\n');
     out.push_str(&format!(
-        "- Use fastsh MCP instead of `run_command` for local searches, file/log inspection, git/build/test runs, and web doc fetches: {ANTIGRAVITY_TOOL_ROUTE}.\n"
+        "- Route batches, searches, POSIX pipes, logs, git/build/test, and GET fetches to fastsh MCP ({ANTIGRAVITY_TOOL_ROUTE}); use `run_command` for TTYs, simple PowerShell, or host shell state.\n"
     ));
+    out.push_str("- Signatures:\n");
+    out.push_str("  - `run`: `{ cmd, cwd?, timeout_ms?, compact?, max_output_bytes? }`\n");
+    out.push_str("  - `run_batch`: `{ cwd?, cmds?, jobs?: [{ id?, cmd, cwd?, after?, after_any? }], compact?, fail_fast? }`\n");
+    out.push_str("  - `session`: `{ action: \"start\"|\"read\"|\"write\"|\"kill\"|\"list\", id?, cmd?, cwd?, input?, wait_ms?, wait_for?, timeout_ms? }`\n");
     out.push_str(
-        "- Batch independent lookups in 1 `run_batch` call; pass `compact: true` or `max_output_bytes`, and narrow reads with `outline`/`slice`/`rg --counts`.\n",
+        "- Batch in `run_batch`; use `compact: true`, `max_output_bytes`, `outline`/`slice`/`rg --counts`.\n",
     );
     out.push_str(
         "- Prefer built-in `which` over `where`, and `fetch` over `curl`/`Invoke-WebRequest` for plain HTTP GETs only (POST, custom headers, auth, and binary downloads still use `curl`).\n",
     );
     out.push_str(&format!(
-        "- Subagents & `/swarm` workers: set `EnableMCPTools: true` (or `TypeName: \"self\"`) and use `call_mcp_tool` (`ServerName: \"fastsh\"`); without MCP tools, {FASTSH_CLI_FALLBACK}.\n"
+        "- Subagents/`/swarm`: `EnableMCPTools: true` (or `TypeName: \"self\"`) + `call_mcp_tool` (`ServerName: \"fastsh\"`); else {FASTSH_CLI_FALLBACK}.\n"
     ));
     out.push_str(&format!("- {SHELL_SUPPORT}.\n"));
-    out.push_str(
-        "- Antigravity drops any call after 3 minutes, output included. For work that may pass 2 minutes, `session` `start`, then `read` with `wait_for: \"@exit\"`.\n",
-    );
+    out.push_str("- >2 min work: `session` `start`, then `read` `wait_for: \"@exit\"` (3 min limit).\n");
     if include_allow_shell {
-        out.push_str(
-            "- For `run_command` itself (interactive TTYs, host-only shell env), add `# allow-shell`.\n",
-        );
+        out.push_str("- Add `# allow-shell` for `run_command` (TTYs, host env).\n");
     }
-    out.push_str(
-        "- Use the `/fastsh` skill (`skills/fastsh/SKILL.md`) for built-ins, `run_batch` DAG jobs, 2-step `fetch` cache queries, and `session` workflows.\n",
-    );
+    out.push_str("- Skill: `/fastsh` (`skills/fastsh/SKILL.md`).\n");
     out
 }
 
@@ -2933,6 +2931,8 @@ pub fn run_install_request(
             );
         }
     }
+    let mut rules_section_printed = false;
+    let mut agy_rules_written = false;
     if with_rules {
         let mut rules = detect_rule_targets(homes, &targets, dry_run || no_mcp, no_hooks);
         rules.retain(|r| allowed(r.agent()));
@@ -2942,6 +2942,7 @@ pub fn run_install_request(
             }
         }) {
             out.push_str("\nAgent Rules:\n");
+            rules_section_printed = true;
             for r in &rules {
                 match r {
                     RuleTarget::Standalone {
@@ -3002,26 +3003,11 @@ pub fn run_install_request(
                     _ => {}
                 }
             }
-            // The `/fastsh` skill replaces the pre-2.0 IDE workflow: drop the stale copy on
-            // upgrade so Antigravity does not load two diverging instruction sets.
-            let agy_rules_written = rules.iter().any(|r| {
+            agy_rules_written = rules.iter().any(|r| {
                 matches!(r, RuleTarget::Standalone { agent: "antigravity", detected: true, .. })
             });
-            let legacy = legacy_antigravity_workflow_path(homes);
-            if agy_rules_written && is_fastsh_legacy_workflow(&legacy) {
-                if dry_run {
-                    out.push_str(&format!("  ✔ would remove legacy {}\n", legacy.display()));
-                } else {
-                    match fs::remove_file(&legacy) {
-                        Ok(()) => {
-                            out.push_str(&format!("  ✔ removed legacy {}\n", legacy.display()))
-                        }
-                        Err(e) => out.push_str(&format!(
-                            "  ✗ failed to remove legacy {}: {e}\n",
-                            legacy.display()
-                        )),
-                    }
-                }
+            if agy_rules_written {
+                cleanup_legacy_antigravity_workflow(homes, dry_run, &mut out);
             }
         }
 
@@ -3111,6 +3097,23 @@ pub fn run_install_request(
                 }
             }
         }
+    }
+    if !agy_rules_written
+        && allowed("antigravity")
+        && targets.iter().any(|t| t.id == "antigravity" && t.detected)
+        && homes
+            .user_profile
+            .join(".gemini")
+            .join("config")
+            .join("rules")
+            .join("fastsh.md")
+            .is_file()
+        && is_fastsh_legacy_workflow(&legacy_antigravity_workflow_path(homes))
+    {
+        if !rules_section_printed {
+            out.push_str("\nAgent Rules:\n");
+        }
+        cleanup_legacy_antigravity_workflow(homes, dry_run, &mut out);
     }
     let ms = start.elapsed().as_millis();
     out.push_str(&format!("[{ms}ms · install]"));
@@ -3296,11 +3299,56 @@ fn antigravity_skill_dir(homes: &HomePaths) -> PathBuf {
         .join("fastsh")
 }
 
-/// True only for a workflow fastsh generated (it starts with the rendered rule heading), so a
-/// user's own `global_workflows/fastsh.md` is never deleted.
+/// Strips an optional leading YAML frontmatter block (`---` ... `---`). Unclosed frontmatter
+/// returns the input unchanged so user-owned text is never misclassified.
+fn strip_yaml_frontmatter(text: &str) -> &str {
+    let Some(after_open) = text
+        .strip_prefix("---\r\n")
+        .or_else(|| text.strip_prefix("---\n"))
+    else {
+        return text;
+    };
+    let mut offset = 0usize;
+    for line in after_open.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\r', '\n']);
+        offset += line.len();
+        if content == "---" {
+            return &after_open[offset..];
+        }
+    }
+    text
+}
+
+/// True only for a workflow fastsh generated (it starts with the rendered rule heading,
+/// optionally preceded by a YAML frontmatter block), so a user's own
+/// `global_workflows/fastsh.md` is never deleted.
 fn is_fastsh_legacy_workflow(path: &Path) -> bool {
-    fs::read_to_string(path)
-        .is_ok_and(|raw| strip_bom(&raw).trim_start().starts_with(RULE_CONTENT_HEADING))
+    fs::read_to_string(path).is_ok_and(|raw| {
+        let trimmed = strip_bom(&raw).trim_start();
+        strip_yaml_frontmatter(trimmed)
+            .trim_start()
+            .starts_with(RULE_CONTENT_HEADING)
+    })
+}
+
+/// Removes the pre-2.0 fastsh-owned `~/.gemini/antigravity/global_workflows/fastsh.md` copy
+/// (or reports it under `dry_run`) so Antigravity does not load diverging instruction sets.
+fn cleanup_legacy_antigravity_workflow(homes: &HomePaths, dry_run: bool, out: &mut String) {
+    let legacy = legacy_antigravity_workflow_path(homes);
+    if !is_fastsh_legacy_workflow(&legacy) {
+        return;
+    }
+    if dry_run {
+        out.push_str(&format!("  ✔ would remove legacy {}\n", legacy.display()));
+    } else {
+        match fs::remove_file(&legacy) {
+            Ok(()) => out.push_str(&format!("  ✔ removed legacy {}\n", legacy.display())),
+            Err(e) => out.push_str(&format!(
+                "  ✗ failed to remove legacy {}: {e}\n",
+                legacy.display()
+            )),
+        }
+    }
 }
 
 /// Physical location of `path` when this process runs inside an MSIX app's file-system
@@ -9449,6 +9497,11 @@ model:
         assert!(agy_rule.contains("/fastsh"), "{agy_rule}");
         assert!(agy_rule.contains("# allow-shell"), "{agy_rule}");
         assert!(agy_rule.contains("executable path in the fastsh MCP configuration"), "{agy_rule}");
+        assert!(agy_rule.contains("- Signatures:"), "{agy_rule}");
+        assert!(agy_rule.contains("`run`: `{ cmd, cwd?, timeout_ms?, compact?, max_output_bytes? }`"), "{agy_rule}");
+        assert!(agy_rule.contains("`run_batch`: `{ cwd?, cmds?, jobs?:"), "{agy_rule}");
+        assert!(agy_rule.contains("`session`: `{ action: \"start\"|\"read\"|\"write\"|\"kill\"|\"list\""), "{agy_rule}");
+        assert!(agy_rule.contains("use `run_command` for TTYs, simple PowerShell, or host shell state"), "{agy_rule}");
         assert!(!agy_rule.contains("LOCALAPPDATA"), "{agy_rule}");
         assert!(agy_rule.len() < 2000, "always_on rule must stay lean (len={})", agy_rule.len());
 
@@ -11145,14 +11198,22 @@ model:
         let exe = std::env::current_exe().unwrap();
         let only = ["antigravity".to_string()];
 
-        // A user-owned workflow with the same name is never touched.
-        fs::write(&legacy_wf, "# My own fastsh notes\n").unwrap();
-        run_install_filtered(&homes, &exe, false, None, true, false, Some(&only)).unwrap();
-        assert_eq!(fs::read_to_string(&legacy_wf).unwrap(), "# My own fastsh notes\n");
-        run_uninstall_with_paths(&homes, false).unwrap();
-        assert!(legacy_wf.is_file());
+        // A user-owned workflow with the same name is never touched (with or without frontmatter,
+        // or with unclosed frontmatter).
+        for keep in [
+            "# My own fastsh notes\n",
+            "---\ntitle: Personal\n---\n\n# My own fastsh notes\n",
+            "---\n# fastsh Usage (Windows)\n",
+        ] {
+            fs::write(&legacy_wf, keep).unwrap();
+            run_install_filtered(&homes, &exe, false, None, true, false, Some(&only)).unwrap();
+            assert_eq!(fs::read_to_string(&legacy_wf).unwrap(), keep);
+            run_uninstall_with_paths(&homes, false).unwrap();
+            assert!(legacy_wf.is_file());
+        }
 
-        // Plain install (no --with-rules) keeps the old workflow; --with-rules dry-run reports it.
+        // Plain install (no --with-rules) keeps the old workflow when config/rules/fastsh.md does
+        // not exist yet; --with-rules dry-run reports it.
         fs::write(agy_cfg_dir.join("mcp_config.json"), "{}").unwrap();
         fs::write(&legacy_wf, legacy_body).unwrap();
         run_install_filtered(&homes, &exe, false, None, false, false, Some(&only)).unwrap();
@@ -11177,8 +11238,20 @@ model:
         .unwrap();
         assert!(cfg["mcpServers"]["fastsh"].get("tools").is_none(), "{cfg}");
 
-        // Uninstall: a legacy copy that reappeared is removed; skills/fastsh/ goes only when empty.
-        fs::write(&legacy_wf, legacy_body).unwrap();
+        // Plain install (no --with-rules) removes a stale legacy workflow (including CRLF YAML
+        // frontmatter) when config/rules/fastsh.md already exists.
+        let legacy_fm = "\u{feff}---\r\ntrigger: always_on\r\n---\r\n\r\n# fastsh Usage (Windows)\r\n- old guidance\r\n";
+        assert!(agy_cfg_dir.join("rules").join("fastsh.md").is_file());
+        fs::write(&legacy_wf, legacy_fm).unwrap();
+        let dry_plain = run_install_filtered(&homes, &exe, true, None, false, false, Some(&only)).unwrap();
+        assert!(dry_plain.contains("would remove legacy"), "{dry_plain}");
+        assert!(legacy_wf.is_file());
+        let plain_out = run_install_filtered(&homes, &exe, false, None, false, false, Some(&only)).unwrap();
+        assert!(plain_out.contains("removed legacy"), "{plain_out}");
+        assert!(!legacy_wf.exists());
+
+        // Uninstall: a frontmatter-prefixed legacy copy that reappeared is removed; skills/fastsh/ goes only when empty.
+        fs::write(&legacy_wf, legacy_fm).unwrap();
         let dry_un = run_uninstall_with_paths(&homes, true).unwrap();
         assert!(dry_un.contains("SKILL.md") && dry_un.contains("global_workflows"), "{dry_un}");
         assert!(skill.is_file() && legacy_wf.is_file());
