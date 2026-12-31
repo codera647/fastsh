@@ -678,6 +678,7 @@ pub(crate) fn run_outline_sync(
                 globs: &[],
                 types: &no_types,
                 name_filter: None,
+                follow_links: false,
             };
             let active_tq = match_trigram_query.as_ref().filter(|q| !q.is_all());
             // Only use trigram-pruned directory walk when a warm in-memory `TreeRecord` already

@@ -218,6 +218,7 @@ fn emit_skipped_hint(stats: &ExecStats, skipped: usize, flag_hint: &str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_walk(
     roots: &[PathBuf],
     standard_filters: bool,
@@ -225,6 +226,7 @@ fn build_walk(
     no_ignore: bool,
     max_depth: Option<usize>,
     apply_default_noise: bool,
+    follow_links: bool,
     threads: usize,
 ) -> WalkBuilder {
     let mut wb = WalkBuilder::new(&roots[0]);
@@ -238,6 +240,7 @@ fn build_walk(
         .git_global(!no_ignore)
         .git_exclude(!no_ignore)
         .ignore(!no_ignore)
+        .follow_links(follow_links)
         .max_depth(max_depth)
         .threads(threads);
     if apply_default_noise {
@@ -491,6 +494,38 @@ pub(crate) struct WalkConfig<'a> {
     pub types: &'a FileTypes,
     /// GNU `grep --include` / `--exclude` base-name rules; `None` for every other command.
     pub name_filter: Option<&'a NameFilter>,
+    /// Follow symbolic links during traversal (`rg -L` / `--follow`).
+    pub follow_links: bool,
+}
+
+fn deepest_error_path(err: &ignore::Error) -> Option<&Path> {
+    match err {
+        ignore::Error::WithPath { path, err } => {
+            deepest_error_path(err).or(Some(path.as_path()))
+        }
+        ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => {
+            deepest_error_path(err)
+        }
+        ignore::Error::Partial(errs) if errs.len() == 1 => deepest_error_path(&errs[0]),
+        _ => None,
+    }
+}
+
+/// Maps Windows `ERROR_INVALID_NAME` (`os error 123`) on an unmatched literal glob operand
+/// (`*` or `?`) to a clean POSIX-style `No such file or directory` message.
+fn format_walk_error(err: &ignore::Error) -> String {
+    #[cfg(windows)]
+    if err.io_error().and_then(|e| e.raw_os_error())
+        == Some(windows_sys::Win32::Foundation::ERROR_INVALID_NAME as i32)
+    {
+        if let Some(path) = deepest_error_path(err) {
+            let s = path.to_string_lossy();
+            if s.contains(['*', '?']) {
+                return format!("{s}: No such file or directory");
+            }
+        }
+    }
+    err.to_string()
 }
 
 #[derive(Clone, Debug)]
@@ -842,6 +877,7 @@ impl WorkspaceWalk {
         // An ignore file above the root lies outside the watched tree, so ignore-aware walks
         // compare the current content of those files before trusting a cached snapshot.
         let cache_usable = cache_active
+            && !cfg.follow_links
             && (cfg.standard_filters || cfg.no_ignore)
             && cfg.roots.len() == 1
             && cfg.roots[0].is_dir()
@@ -1197,6 +1233,7 @@ impl WorkspaceWalk {
         };
         let want_watched_walk = cache_usable;
         let can_preload_disk = cache.is_enabled()
+            && !cfg.follow_links
             && canon_single_root
                 .as_deref()
                 .is_some_and(|r| !cache.dir_or_ancestor_case_sensitive(r))
@@ -1265,6 +1302,7 @@ impl WorkspaceWalk {
             cfg.no_ignore,
             cfg.max_depth,
             apply_default_noise,
+            cfg.follow_links,
             permit.threads(),
         );
         if let Some(ov_ref) = ov {
@@ -1355,7 +1393,7 @@ impl WorkspaceWalk {
                     let e = match entry {
                         Ok(e) => e,
                         Err(err) => {
-                            wf.local_errs.push(err.to_string());
+                            wf.local_errs.push(format_walk_error(&err));
                             return WalkState::Continue;
                         }
                     };
@@ -1363,12 +1401,16 @@ impl WorkspaceWalk {
                         return WalkState::Continue;
                     }
                     if ctx.root.is_some()
-                        && e.path_is_symlink()
+                        && (e.path_is_symlink() || cfg.follow_links)
                         && ctx
                             .resolve_path(cfg.cwd, &e.path().to_string_lossy(), PathAccess::Read)
                             .is_err()
                     {
-                        return WalkState::Continue;
+                        return if e.file_type().is_some_and(|t| t.is_dir()) {
+                            WalkState::Skip
+                        } else {
+                            WalkState::Continue
+                        };
                     }
                     let path = e.path();
                     let ft = e.file_type();
@@ -1978,6 +2020,8 @@ pub(super) const RG_FLAGS: &[FlagSpec] = &[
     FlagSpec::usize_range("max_columns", Some('M'), Some("max-columns"), 0, usize::MAX),
     // `-r VALUE` is recognised by the parser when the value names a group.
     FlagSpec::str("replace", None, Some("replace")),
+    FlagSpec::flag("follow", Some('L'), Some("follow")),
+    FlagSpec::flag("no_follow", None, Some("no-follow")),
 ];
 
 pub(super) const GREP_FLAGS: &[FlagSpec] = &[
@@ -2869,6 +2913,8 @@ pub(super) fn run_search_sync(
     } else {
         true
     };
+    let follow_links = is_rg
+        && matches!(parsed.last_of(&["follow", "no_follow"]), Some("follow"));
     let force_heading = match parsed.last_of(&["with_filename", "no_filename"]) {
         Some("with_filename") => Some(true),
         Some("no_filename") => Some(false),
@@ -2987,7 +3033,16 @@ pub(super) fn run_search_sync(
         .map(|p| if p.is_dir() { canonicalize_clean(&p).unwrap_or(p) } else { p })
         .collect();
         return run_rg_files(
-            &roots, &path_args, cwd, hidden, no_ignore, max_depth, &globs, &types, ctx,
+            &roots,
+            &path_args,
+            cwd,
+            hidden,
+            no_ignore,
+            follow_links,
+            max_depth,
+            &globs,
+            &types,
+            ctx,
         );
     }
 
@@ -3028,6 +3083,7 @@ pub(super) fn run_search_sync(
             line_regexp,
             hidden,
             no_ignore,
+            follow_links,
             text_mode,
             encoding_mode,
             fallback_enc,
@@ -3235,6 +3291,7 @@ pub(super) fn run_search_sync(
         globs: &globs,
         types: &types,
         name_filter: name_filter.as_ref(),
+        follow_links,
     };
     let ov_base = WorkspaceWalk::override_base(&roots, cwd);
     let ov = WorkspaceWalk::compile_overrides(ov_base, &globs).map_err(|e| (2, e))?;
@@ -3679,6 +3736,7 @@ fn run_rg_counts(
     line_regexp: bool,
     hidden: bool,
     no_ignore: bool,
+    follow_links: bool,
     text_mode: bool,
     encoding_mode: EncodingMode,
     fallback_enc: Option<&'static encoding_rs::Encoding>,
@@ -3794,6 +3852,7 @@ fn run_rg_counts(
             globs,
             types,
             name_filter,
+            follow_links,
         };
         let ov_base = WorkspaceWalk::override_base(roots, cwd);
         let ov = WorkspaceWalk::compile_overrides(ov_base, globs).map_err(|e| (2, e))?;
@@ -3935,6 +3994,7 @@ fn run_rg_files(
     cwd: &Path,
     hidden: bool,
     no_ignore: bool,
+    follow_links: bool,
     max_depth: Option<usize>,
     globs: &[String],
     types: &FileTypes,
@@ -3950,6 +4010,7 @@ fn run_rg_files(
         globs,
         types,
         name_filter: None,
+        follow_links,
     };
     let outcome = WorkspaceWalk::collect_files(&walk_cfg, ctx, true, true).map_err(|e| (2, e))?;
     if outcome.aborted {
@@ -5001,6 +5062,7 @@ pub(super) fn run_fd_raw_sync(
         globs: &excludes,
         types: &no_types,
         name_filter: None,
+        follow_links: false,
     };
     let ov_base = WorkspaceWalk::override_base(&roots, cwd);
     let ov = WorkspaceWalk::compile_overrides(ov_base, &excludes)?;
@@ -5930,6 +5992,7 @@ pub(super) fn run_find_raw_sync(
             true,
             true,
             max_depth,
+            false,
             false,
             permit.threads(),
         );
@@ -8447,5 +8510,234 @@ mod tests {
             globbed.hint
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rg_follow_links_and_root_fence() {
+        let base = std::env::temp_dir().join(format!("fastsh_rg_follow_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let outside = base.join("outside");
+        let inner = base.join("root").join("real_inner");
+        fs::create_dir_all(&inner).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("plain.txt"), "needle_plain\n").unwrap();
+        fs::write(inner.join("in.txt"), "needle_inner\n").unwrap();
+        fs::write(outside.join("secret.txt"), "needle_outside\n").unwrap();
+
+        let link_out = root.join("link_outside");
+        #[cfg(windows)]
+        let dir_link_created = std::os::windows::fs::symlink_dir(&outside, &link_out).is_ok()
+            || std::process::Command::new("cmd")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&link_out)
+                .arg(&outside)
+                .output()
+                .is_ok_and(|o| o.status.success());
+        #[cfg(not(windows))]
+        let dir_link_created = false;
+        let j_ok = dir_link_created && link_out.join("secret.txt").is_file();
+        let cwd = root.to_string_lossy().to_string();
+
+        // Warm non-followed cache first so `-L` proves cache isolation.
+        let r_warm = crate::shell::run_command("rg -n needle_plain .", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_warm.exit_code, 0, "err={}", r_warm.stderr);
+        assert!(r_warm.used_builtin);
+
+        // `-L`, `--follow`, `--follow --no-follow`, `--no-follow -L` stay in-process.
+        for cmd in [
+            "rg -L -n needle_plain .",
+            "rg --follow -n needle_plain .",
+            "rg --follow --no-follow -n needle_plain .",
+            "rg --no-follow -L -n needle_plain .",
+        ] {
+            let r = crate::shell::run_command(cmd, Some(&cwd), None)
+                .await
+                .unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: err={}", r.stderr);
+            assert!(r.used_builtin, "{cmd} fell back: {}", r.stderr);
+            assert!(!r.stderr.contains("unsupported flag"), "{cmd}: {}", r.stderr);
+        }
+
+        if j_ok {
+            // Without `-L`, the directory link is not traversed.
+            let r_no_follow = crate::shell::run_command("rg -n needle_outside .", Some(&cwd), None)
+                .await
+                .unwrap();
+            assert_eq!(r_no_follow.exit_code, 1, "out={} err={}", r_no_follow.stdout, r_no_follow.stderr);
+
+            // Last-wins: `--follow --no-follow` disables following.
+            let r_disabled = crate::shell::run_command(
+                "rg --follow --no-follow -n needle_outside .",
+                Some(&cwd),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(r_disabled.exit_code, 1, "out={} err={}", r_disabled.stdout, r_disabled.stderr);
+
+            // With `-L` / `--no-follow -L` (no `--root`), rg searches through the link.
+            let r_follow = crate::shell::run_command("rg --no-follow -L -n needle_outside .", Some(&cwd), None)
+                .await
+                .unwrap();
+            assert_eq!(r_follow.exit_code, 0, "err={}", r_follow.stderr);
+            assert!(r_follow.used_builtin);
+            assert!(r_follow.stdout.contains("needle_outside"), "out={}", r_follow.stdout);
+
+            let r_files = crate::shell::run_command("rg --files -L .", Some(&cwd), None)
+                .await
+                .unwrap();
+            assert_eq!(r_files.exit_code, 0, "err={}", r_files.stderr);
+            assert!(r_files.stdout.contains("secret.txt"), "out={}", r_files.stdout);
+
+            let r_counts = crate::shell::run_command(
+                "rg --counts -L -e needle_outside -e needle_plain .",
+                Some(&cwd),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(r_counts.exit_code, 0, "err={}", r_counts.stderr);
+            assert!(r_counts.stdout.contains("needle_outside\t1"), "out={}", r_counts.stdout);
+
+            // Under `--root`, a directory link targeting outside `--root` must not leak matches.
+            let r_fenced = crate::shell::run_command_with_root(
+                "rg -L -n needle_outside .",
+                Some(&cwd),
+                None,
+                Some(&root),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                r_fenced.exit_code, 1,
+                "out={} err={}",
+                r_fenced.stdout, r_fenced.stderr
+            );
+            assert!(!r_fenced.stdout.contains("needle_outside"), "out={}", r_fenced.stdout);
+
+            let _ = fs::remove_dir(&link_out);
+        }
+
+        // File symlink check (traversal with -L and confinement under --root).
+        let link_secret = root.join("link_secret.txt");
+        #[cfg(windows)]
+        let file_link_ok = std::os::windows::fs::symlink_file(
+            outside.join("secret.txt"),
+            &link_secret,
+        )
+        .is_ok()
+            && link_secret.is_file();
+        #[cfg(not(windows))]
+        let file_link_ok = false;
+
+        if file_link_ok {
+            let r_file_follow = crate::shell::run_command("rg -L -n needle_outside .", Some(&cwd), None)
+                .await
+                .unwrap();
+            assert_eq!(r_file_follow.exit_code, 0, "err={}", r_file_follow.stderr);
+            assert!(r_file_follow.used_builtin);
+            assert!(
+                r_file_follow.stdout.contains("link_secret.txt"),
+                "out={}",
+                r_file_follow.stdout
+            );
+
+            let r_file_fenced = crate::shell::run_command_with_root(
+                "rg -L -n needle_outside .",
+                Some(&cwd),
+                None,
+                Some(&root),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                r_file_fenced.exit_code, 1,
+                "out={} err={}",
+                r_file_fenced.stdout, r_file_fenced.stderr
+            );
+            assert!(!r_file_fenced.stdout.contains("needle_outside"), "out={}", r_file_fenced.stdout);
+
+            let _ = fs::remove_file(&link_secret);
+        }
+
+        workspace_cache::global().unwatch_root(&root);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn rg_unmatched_glob_formats_not_found() {
+        #[cfg(windows)]
+        {
+            let synthetic = ignore::Error::WithPath {
+                path: PathBuf::from(r"C:\rules\*.yml"),
+                err: Box::new(ignore::Error::WithDepth {
+                    depth: 0,
+                    err: Box::new(ignore::Error::Io(std::io::Error::from_raw_os_error(
+                        windows_sys::Win32::Foundation::ERROR_INVALID_NAME as i32,
+                    ))),
+                }),
+            };
+            assert_eq!(
+                super::format_walk_error(&synthetic),
+                r"C:\rules\*.yml: No such file or directory"
+            );
+
+            let non_glob = ignore::Error::WithPath {
+                path: PathBuf::from(r"C:\rules\bad:name"),
+                err: Box::new(ignore::Error::WithDepth {
+                    depth: 0,
+                    err: Box::new(ignore::Error::Io(std::io::Error::from_raw_os_error(
+                        windows_sys::Win32::Foundation::ERROR_INVALID_NAME as i32,
+                    ))),
+                }),
+            };
+            assert!(!super::format_walk_error(&non_glob).ends_with("No such file or directory"));
+        }
+
+        let base = std::env::temp_dir().join(format!("fastsh_rg_glob_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("existing.md"), "fastsh hit\n").unwrap();
+        let cwd = base.to_string_lossy().to_string();
+
+        for cmd in [r#"rg -n fastsh "*.yml""#, "rg -n fastsh *.yml"] {
+            let r_unmatched = crate::shell::run_command(cmd, Some(&cwd), None)
+                .await
+                .unwrap();
+            assert_eq!(
+                r_unmatched.exit_code, 2,
+                "{cmd}: out={} err={}",
+                r_unmatched.stdout, r_unmatched.stderr
+            );
+            assert!(
+                r_unmatched.stderr.contains("No such file or directory")
+                    || r_unmatched.stderr.contains("cannot find"),
+                "{cmd}: err={}",
+                r_unmatched.stderr
+            );
+            assert!(!r_unmatched.stderr.contains("os error 123"), "{cmd}: err={}", r_unmatched.stderr);
+        }
+
+        let r_quiet = crate::shell::run_command(r#"rg --no-messages -n fastsh "*.yml""#, Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_quiet.exit_code, 2);
+        assert_eq!(r_quiet.stderr, "");
+
+        let r_mixed = crate::shell::run_command(
+            r#"rg -n fastsh existing.md "*.yml""#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_mixed.exit_code, 2);
+        assert!(r_mixed.stdout.contains("fastsh hit"), "out={}", r_mixed.stdout);
+        assert!(!r_mixed.stderr.contains("os error 123"), "err={}", r_mixed.stderr);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
