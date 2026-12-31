@@ -14,10 +14,9 @@ pub enum JsonServerShape {
     /// `{ "type": "local", "command": "<exe>", "args": [...], "tools": ["*"] }`.
     /// An existing user-customized `tools` array is preserved on re-install.
     CopilotLocal,
-    /// Antigravity 2.0: `{ "command": "<exe>", "args": [...], "tools": { "run": {"eager": true},
-    /// "run_batch": {"eager": true}, "session": {"eager": true} } }` so `mcp_fastsh_*` load directly.
-    /// Existing user entries in `tools` are preserved; install clears `"disabled": true`.
-    AntigravityEager,
+    /// Antigravity 2.0: `{ "command": "<exe>", "args": [...] }`. Install clears `"disabled": true`
+    /// and removes `tools.<fastsh tool>.eager: true`, which hides the whole server in App 2.42.0.
+    Antigravity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +44,8 @@ pub enum HomeBase {
     StrataHome,
     /// AtomCode home directory: `ATOMCODE_HOME` if set, else `%USERPROFILE%\.atomcode`.
     AtomCodeHome,
+    /// Crush config directory: `CRUSH_GLOBAL_CONFIG` if set, else `<XDG config>\crush`.
+    CrushHome,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +73,8 @@ pub enum ConfigKindSpec {
     YamlMapServers {
         section: &'static str,
     },
+    /// Crush's `crushrc`: Bash that Crush runs, holding a marked block with `mcp add fastsh`.
+    CrushRc,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +178,7 @@ pub enum AgentHookKind {
     DshGuard,
     PiGuardTs,
     OmpGuardTs,
+    OpenCodeGuardJs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,7 +212,7 @@ const DEVIN_BASE: HomeBase = if cfg!(windows) {
     HomeBase::XdgConfig
 };
 
-/// Canonical registry of all 23 supported coding agents.
+/// Canonical registry of all 24 supported coding agents.
 /// Ordering matters: `claude-code` MUST precede `claude-desktop`, `devin` MUST precede `windsurf`,
 /// and `oh-my-pi` MUST precede `pi`.
 pub const AGENTS: &[AgentSpec] = &[
@@ -242,7 +246,7 @@ pub const AGENTS: &[AgentSpec] = &[
             detect_mode: DetectMode::AntigravityDual,
             kind: ConfigKindSpec::JsonServers {
                 path: MCP_SERVERS_PATH,
-                shape: JsonServerShape::AntigravityEager,
+                shape: JsonServerShape::Antigravity,
                 ensure_schema_version: None,
             },
         },
@@ -282,6 +286,8 @@ pub const AGENTS: &[AgentSpec] = &[
             ClientMatcher::Contains("claude-code"),
             ClientMatcher::Contains("claude_code"),
             ClientMatcher::Contains("claude code"),
+            // The Claude desktop app's name for its agent sessions (Code tab), which run Claude Code.
+            ClientMatcher::Prefix("local-agent-mode-"),
         ],
         runtime_env_rules: &[
             RuntimeEnvRule::RuntimePrefix("CLAUDE_CODE_"),
@@ -617,7 +623,11 @@ pub const AGENTS: &[AgentSpec] = &[
             },
             requires_dir: None,
         }],
-        hook: None,
+        hook: Some(AgentHookSpec {
+            kind: AgentHookKind::OpenCodeGuardJs,
+            base: HomeBase::XdgConfig,
+            rel_path: &["opencode", "plugins", "fastsh-guard.js"],
+        }),
     },
     // 13. Muse
     AgentSpec {
@@ -1043,6 +1053,37 @@ pub const AGENTS: &[AgentSpec] = &[
             rel_path: &["hooks.json"],
         }),
     },
+    // 24. Crush (github.com/charmbracelet/crush)
+    AgentSpec {
+        id: "crush",
+        display_name: "Crush",
+        default_preset: None,
+        client_matchers: &[ClientMatcher::Exact("crush")],
+        runtime_env_rules: &[RuntimeEnvRule::ExactVal {
+            key: "CRUSH",
+            val: "1",
+        }],
+        config: AgentConfigSpec {
+            label: "Crush",
+            base: HomeBase::CrushHome,
+            rel_dir: &[],
+            detect_rel_dir: None,
+            file_name: "crushrc",
+            preferred_alt_file_name: None,
+            legacy_file_name: None,
+            detect_mode: DetectMode::FileOrDir,
+            kind: ConfigKindSpec::CrushRc,
+        },
+        rules: &[AgentRuleSpec {
+            base: HomeBase::CrushHome,
+            rel_path: &["CRUSH.md"],
+            format: RuleFormat::MarkedBlock {
+                naming: RuleNaming::DoubleUnderscore,
+            },
+            requires_dir: None,
+        }],
+        hook: None,
+    },
 ];
 
 pub fn find_agent(id: &str) -> Option<&'static AgentSpec> {
@@ -1408,8 +1449,8 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn registry_has_23_unique_agents_in_canonical_order() {
-        assert_eq!(AGENTS.len(), 23);
+    fn registry_has_24_unique_agents_in_canonical_order() {
+        assert_eq!(AGENTS.len(), 24);
         let ids: Vec<&str> = AGENTS.iter().map(|a| a.id).collect();
         assert_eq!(
             ids,
@@ -1437,14 +1478,15 @@ mod tests {
                 "qoder-cli",
                 "strata",
                 "atomcode",
+                "crush",
             ]
         );
 
         let unique_ids: HashSet<&str> = ids.iter().copied().collect();
-        assert_eq!(unique_ids.len(), 23);
+        assert_eq!(unique_ids.len(), 24);
 
         let unique_names: HashSet<&str> = AGENTS.iter().map(|a| a.display_name).collect();
-        assert_eq!(unique_names.len(), 23);
+        assert_eq!(unique_names.len(), 24);
     }
 
     #[test]
@@ -1604,6 +1646,7 @@ mod tests {
         assert_eq!(normalize_client("Claude Code"), "claude-code");
         assert_eq!(normalize_client("claude_code_cli"), "claude-code");
         assert_eq!(normalize_client("Claude Desktop"), "claude-desktop");
+        assert_eq!(normalize_client("local-agent-mode-fastsh"), "claude-code");
         assert_eq!(normalize_client("agy"), "antigravity");
         assert_eq!(normalize_client("agy-cli"), "antigravity");
         assert_eq!(normalize_client("fastsh-cli"), "cli");
@@ -1631,6 +1674,8 @@ mod tests {
         assert_eq!(normalize_client("atomcode"), "atomcode");
         assert_eq!(normalize_client("AtomCode"), "atomcode");
         assert_eq!(normalize_client("atomcode-cli"), "atomcode");
+        assert_eq!(normalize_client("crush"), "crush");
+        assert_eq!(normalize_client("candy-crush"), "candy-crush");
         assert_eq!(normalize_client("unknown-host"), "unknown-host");
         // Privacy guard: path/email-like clientInfo strings must collapse to "other".
         assert_eq!(normalize_client(r"C:\Users\Demo\agent"), "other");
