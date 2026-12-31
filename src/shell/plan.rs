@@ -10633,7 +10633,6 @@ fn stmt_may_read_stdin(stmt: &Stmt, frame: &PlanFrame) -> bool {
                     | "dirname"
                     | "realpath"
                     | "which"
-                    | "slice"
                     | "outline"
                     | "pwd"
                     | "fetch"
@@ -10700,12 +10699,12 @@ fn cmd_actually_reads_stdin(cmd_name: &str, rest_args: &[String]) -> bool {
         | "dirname"
         | "realpath"
         | "which"
-        | "slice"
         | "outline"
         | "sleep"
         | "pwd"
         | "fetch"
         | "websearch" => false,
+        "slice" => crate::builtins_code::slice_args_read_stdin(rest_args),
         "rg" | "grep" => {
             let specs = if lower == "rg" { RG_FLAGS } else { GREP_FLAGS };
             let Ok(parsed) = PosixArgParser::parse(&lower, specs, rest_args, ParseOptions::default())
@@ -13255,10 +13254,58 @@ mod tests {
             "diff",
             "xargs",
             "tee",
+            "slice",
         ] {
             let args = ["--no-such-flag".to_string()];
             assert!(super::cmd_actually_reads_stdin(name, &args), "{name}");
         }
+        assert!(!super::cmd_actually_reads_stdin("slice", &["a.txt:1-2".to_string()]));
+        assert!(super::cmd_actually_reads_stdin("slice", &["/dev/stdin:1-2".to_string()]));
+        assert!(super::cmd_actually_reads_stdin("slice", &["/dev/fd/0:1-2".to_string()]));
+        assert!(super::cmd_actually_reads_stdin("slice", &["-:1-2".to_string()]));
+        assert!(!super::cmd_actually_reads_stdin("slice", &["--help".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn slice_reads_dev_stdin_in_pipeline_and_preserves_stdin_for_files() {
+        let dir = spaced_dir("slice_stdin");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "file1\nfile2\n").unwrap();
+        let cwd = dir.to_string_lossy().to_string();
+
+        let r = crate::shell::run_command_with_root(
+            r#"printf "a\nb\nc\n" | slice /dev/stdin:1-2"#,
+            Some(&cwd),
+            Some(5_000),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "err={}", r.stderr);
+        assert_eq!(r.stdout, "==> /dev/stdin:1-2 (of 3) <==\n1: a\n2: b\n");
+
+        let r = crate::shell::run_command_with_root(
+            r#"printf "keep\n" | { slice a.txt:1-1; cat; }"#,
+            Some(&cwd),
+            Some(5_000),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "err={}", r.stderr);
+        assert_eq!(r.stdout, "==> a.txt:1-1 (of 2) <==\n1: file1\nkeep\n");
+
+        let r = crate::shell::run_command_with_root(
+            r#"printf "a\nb\nc\n" | slice /dev/stdin:1-2"#,
+            Some(&cwd),
+            Some(5_000),
+            Some(&dir),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "root err={}", r.stderr);
+        assert_eq!(r.stdout, "==> /dev/stdin:1-2 (of 3) <==\n1: a\n2: b\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

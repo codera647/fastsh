@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
-use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext};
+use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader};
 use futures::future::LocalBoxFuture;
 use futures::FutureExt;
 use grep_matcher::Matcher;
@@ -1159,10 +1159,11 @@ impl ShellCommand for SliceCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
+            let stdin = context.stdin;
             let mut stdout = context.stdout;
             let mut stderr = context.stderr;
             let code = tokio::task::spawn_blocking(move || {
-                let (c, out, err) = run_slice_sync(&args, &cwd, &ctx);
+                let (c, out, err) = run_slice_sync(&args, &cwd, &ctx, Some(&stdin));
                 if !out.is_empty() {
                     let _ = stdout.write_all(out.as_bytes());
                 }
@@ -2241,10 +2242,30 @@ const SLICE_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
+pub(crate) fn slice_args_read_stdin(args: &[String]) -> bool {
+    let Ok(parsed) = PosixArgParser::parse("slice", SLICE_SPECS, args, ParseOptions::default())
+    else {
+        return true;
+    };
+    if parsed.has("help") {
+        return false;
+    }
+    let context = parsed.last_usize("context").unwrap_or(10);
+    parsed.into_positionals().iter().any(|raw| {
+        parse_slice_target(raw, context).is_some_and(|target| {
+            let file_str = match target {
+                SliceTarget::LineRanges(f, _) | SliceTarget::Symbol(f, _) => f,
+            };
+            crate::shell::fence::is_stdin_device(file_str)
+        })
+    })
+}
+
 pub(crate) fn run_slice_sync(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
+    stdin: Option<&ShellPipeReader>,
 ) -> (i32, String, String) {
     let parsed = match PosixArgParser::parse("slice", SLICE_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -2278,6 +2299,7 @@ pub(crate) fn run_slice_sync(
     let mut out = String::new();
     let mut err = String::new();
     let mut code = 0;
+    let mut cached_stdin: Option<std::sync::Arc<Vec<u8>>> = None;
     // Sections printed so far: a blank line goes between sections, never before the first.
     let mut sections = 0usize;
     for raw in &specs {
@@ -2294,6 +2316,23 @@ pub(crate) fn run_slice_sync(
         let read = if crate::shell::fence::is_null_device(file_str) {
             // `/dev/null` / `NUL`: an empty file (reported as past EOF), never a path lookup.
             Ok(std::sync::Arc::new(Vec::new()))
+        } else if crate::shell::fence::is_stdin_device(file_str) {
+            if let Some(bytes) = &cached_stdin {
+                Ok(std::sync::Arc::clone(bytes))
+            } else {
+                let res = match stdin {
+                    Some(reader) => crate::shell::read_stdin(reader, ctx, 0),
+                    None => Ok(Vec::new()),
+                };
+                if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                    return (124, String::new(), String::new());
+                }
+                res.map(|buf| {
+                    let arc = std::sync::Arc::new(buf);
+                    cached_stdin = Some(std::sync::Arc::clone(&arc));
+                    arc
+                })
+            }
         } else {
             let full = match ctx.resolve_path(cwd, file_str, PathAccess::Read) {
                 Ok(p) => p,
@@ -3053,7 +3092,7 @@ mod tests {
         for null_dev in ["/dev/null", "NUL"] {
             let (code, out, err) = run_outline_sync(&[null_dev.into()], &dir, &ctx);
             assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""), "outline {null_dev}");
-            let (code, out, err) = run_slice_sync(&[format!("{null_dev}:1-5")], &dir, &ctx);
+            let (code, out, err) = run_slice_sync(&[format!("{null_dev}:1-5")], &dir, &ctx, None);
             assert_eq!(code, 0, "slice {null_dev} err={err}");
             assert!(out.contains("(of 0, past EOF)"), "slice {null_dev} out={out}");
         }
@@ -3089,7 +3128,7 @@ mod tests {
         assert!(out.contains("f4"));
         assert!(!out.contains("truncated at"));
 
-        let (sc, sout, serr) = run_slice_sync(&["m.rs:10-20".into()], &base, &ctx);
+        let (sc, sout, serr) = run_slice_sync(&["m.rs:10-20".into()], &base, &ctx, None);
         assert_eq!(sc, 0, "err: {serr}");
         assert!(sout.contains("past EOF"));
 
@@ -3119,7 +3158,7 @@ mod tests {
         let ctx = test_ctx();
         let run = |args: &[&str]| {
             let owned: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
-            run_slice_sync(&owned, &base, &ctx)
+            run_slice_sync(&owned, &base, &ctx, None)
         };
 
         // Parser: the last colon splits file from ranges; every selector form works per range.
@@ -4592,5 +4631,80 @@ static const char* name_of(int id) {
         check_symbols("go", go, &[("f", &[(1, 5)])]);
         let ts = "function f({ a }: { a: string }) {\n  return `x ${a ? '}' : `{`} y`;\n}\nconst g = wrap(() => {\n  return 1;\n})\nconst h = 1;\n";
         check_symbols("ts", ts, &[("f", &[(1, 3)]), ("g", &[(4, 6)])]);
+    }
+
+    #[test]
+    fn slice_reads_dev_stdin_and_caches_for_repeated_targets() {
+        let base = std::env::temp_dir().join(format!("fastsh_slice_stdin_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let ctx = test_ctx();
+        let run_with_stdin = |args: &[&str], input: &[u8], c: &ExecCtx| {
+            let (r, mut w) = deno_task_shell::pipe();
+            w.write_all(input).unwrap();
+            drop(w);
+            let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            run_slice_sync(&owned, &base, c, Some(&r))
+        };
+
+        // Exact issue #315 reproduction.
+        let (code, out, err) = run_with_stdin(&["/dev/stdin:1-2"], b"a\nb\nc\n", &ctx);
+        assert_eq!(code, 0, "err={err}");
+        assert_eq!(out, "==> /dev/stdin:1-2 (of 3) <==\n1: a\n2: b\n");
+
+        // Multi-range, repeated stdin targets, /dev/fd/0, `-`, `-N`, CRLF.
+        let (code, out, err) =
+            run_with_stdin(&["/dev/stdin:1-2,4-5"], b"l1\r\nl2\r\nl3\r\nl4\r\nl5\r\n", &ctx);
+        assert_eq!(code, 0, "err={err}");
+        assert_eq!(
+            out,
+            "==> /dev/stdin:1-2 (of 5) <==\n1: l1\n2: l2\n\n==> /dev/stdin:4-5 (of 5) <==\n4: l4\n5: l5\n"
+        );
+
+        let (code, out, err) =
+            run_with_stdin(&["/dev/stdin:1-1", "/dev/stdin:3-3"], b"x\ny\nz\n", &ctx);
+        assert_eq!(code, 0, "err={err}");
+        assert_eq!(
+            out,
+            "==> /dev/stdin:1-1 (of 3) <==\n1: x\n\n==> /dev/stdin:3-3 (of 3) <==\n3: z\n"
+        );
+
+        let (code, out, err) = run_with_stdin(&["/dev/fd/0:1-2"], b"a\nb\nc\n", &ctx);
+        assert_eq!(code, 0, "err={err}");
+        assert_eq!(out, "==> /dev/fd/0:1-2 (of 3) <==\n1: a\n2: b\n");
+
+        let (code, out, err) = run_with_stdin(&["--", "-:2-3"], b"a\nb\nc\n", &ctx);
+        assert_eq!(code, 0, "err={err}");
+        assert_eq!(out, "==> -:2-3 (of 3) <==\n2: b\n3: c\n");
+
+        let (code, out, err) = run_with_stdin(&["-N", "/dev/stdin:1-2"], b"a\nb\nc\n", &ctx);
+        assert_eq!(code, 0, "err={err}");
+        assert_eq!(out, "==> /dev/stdin:1-2 (of 3) <==\na\nb\n");
+
+        // Empty stdin reports past EOF cleanly.
+        let (code, out, err) = run_with_stdin(&["/dev/stdin:1-2"], b"", &ctx);
+        assert_eq!(code, 0, "err={err}");
+        assert_eq!(out, "==> /dev/stdin:1-2 (of 0, past EOF) <==\n");
+
+        // Works under --root fence.
+        let rooted = ExecCtx {
+            stats: Arc::new(crate::shell::ExecStats::default()),
+            root: Some(canonicalize_clean(&base).unwrap_or_else(|_| base.clone())),
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        let (code, out, err) = run_with_stdin(&["/dev/stdin:1-2"], b"a\nb\nc\n", &rooted);
+        assert_eq!(code, 0, "root err={err}");
+        assert_eq!(out, "==> /dev/stdin:1-2 (of 3) <==\n1: a\n2: b\n");
+
+        // slice_args_read_stdin matches target operands accurately.
+        assert!(!slice_args_read_stdin(&["a.txt:1-2".into()]));
+        assert!(slice_args_read_stdin(&["/dev/stdin:1-2".into()]));
+        assert!(slice_args_read_stdin(&["/dev/fd/0:1-2".into()]));
+        assert!(slice_args_read_stdin(&["--".into(), "-:2-3".into()]));
+        assert!(!slice_args_read_stdin(&["--help".into()]));
+        assert!(slice_args_read_stdin(&["--no-such-flag".into()]));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

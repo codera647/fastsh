@@ -24,6 +24,11 @@ pub(crate) fn is_null_device(raw: &str) -> bool {
         || raw.eq_ignore_ascii_case(r"\\?\nul")
 }
 
+/// Returns `true` when `raw` names stdin (`-`, `/dev/stdin`, or `/dev/fd/0`).
+pub(crate) fn is_stdin_device(raw: &str) -> bool {
+    raw == "-" || raw.eq_ignore_ascii_case("/dev/stdin") || raw.eq_ignore_ascii_case("/dev/fd/0")
+}
+
 fn local_entry_exists(cwd: &Path, raw: &str) -> bool {
     resolve_arg_path(cwd, raw).symlink_metadata().is_ok()
 }

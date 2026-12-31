@@ -604,9 +604,9 @@ fn d_slice(
     cwd: &Path,
     _env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
-    _stdin: Option<ShellPipeReader>,
+    stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_slice_sync(args, cwd, ctx)
+    run_slice_sync(args, cwd, ctx, stdin.as_ref())
 }
 
 fn d_jq(
